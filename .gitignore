@@ -1,0 +1,12 @@
+/target/
+/.tools/
+/.agents/
+/.opencode/
+/skills-lock.json
+/brand/*.zip
+/brand/concepts/*
+!/brand/concepts/vigia-v2.svg
+/brand/vigia/vista.png
+*.pdb
+.env
+.env.*
