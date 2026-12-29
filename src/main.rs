@@ -3,6 +3,7 @@
 mod codex;
 mod google;
 mod kimi;
+mod network;
 mod ui;
 use codex::{Account, Action, home, now};
 use serde::{Deserialize, Serialize};
@@ -92,7 +93,10 @@ impl Notice {
         })
     }
 }
+#[derive(Default)]
 struct State {
+    offline: bool,
+    refresh_pending: bool,
     data: Settings,
     demo: bool,
     busy: Option<mpsc::Receiver<Reply>>,
@@ -108,10 +112,8 @@ impl State {
             .unwrap_or_default();
         Self {
             data,
-            demo: false,
-            busy: None,
-            message: "",
-            scroll: 0,
+            offline: network::offline(),
+            ..Default::default()
         }
     }
     fn save(&mut self) {
@@ -124,9 +126,29 @@ impl State {
             self.message = "No se pudo guardar la configuración";
         }
     }
+    fn connectivity(&mut self, offline: bool) -> bool {
+        if self.offline == offline {
+            return false;
+        }
+        self.offline = offline;
+        self.refresh_pending = !offline;
+        if self.message == network::OFFLINE {
+            self.message = ""
+        }
+        true
+    }
     fn start(&mut self, action: Action, id: u64) {
         if self.demo || self.busy.is_some() {
             return;
+        }
+        if self.offline && action != Action::Logout {
+            if action == Action::Login {
+                self.message = network::OFFLINE
+            }
+            return;
+        }
+        if action == Action::Read {
+            self.refresh_pending = false;
         }
         let ids: Vec<_> = if action == Action::Read {
             self.data
@@ -153,6 +175,9 @@ impl State {
         };
         thread::spawn(move || {
             for id in ids {
+                if action == Action::Read && network::offline() {
+                    break;
+                }
                 let result = match id {
                     google::ID => google::run(action),
                     kimi::ID => kimi::run(action),
@@ -169,6 +194,13 @@ impl State {
         while let Some(rx) = &self.busy {
             match rx.try_recv() {
                 Ok((id, action, result)) => {
+                    if action == Action::Read && (self.offline || self.refresh_pending) {
+                        continue;
+                    }
+                    if action == Action::Login && self.offline && result.is_err() {
+                        self.message = network::OFFLINE;
+                        continue;
+                    }
                     notice = Notice::from_reply(id, action, &result);
                     self.apply(id, action, result);
                     self.save();
@@ -292,13 +324,38 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn outage_does_not_invalidate_session_or_cache() {
+        let mut s = State::default();
+        s.data.google = Some(Account {
+            id: google::ID,
+            updated: 123,
+            metrics: vec![("Gemini 5h".into(), 72, Some(456))],
+            ..Default::default()
+        });
+        assert!(s.connectivity(true));
+        s.start(Action::Read, 0);
+        assert!(s.busy.is_none());
+        let (tx, rx) = mpsc::channel();
+        s.busy = Some(rx);
+        tx.send((google::ID, Action::Read, Err(codex::RECONNECT)))
+            .unwrap();
+        drop(tx);
+        assert!(s.connectivity(false));
+        s.receive();
+        assert!(s.refresh_pending);
+        assert!(!s.connectivity(false));
+        let a = s.data.google.unwrap();
+        assert_eq!((a.updated, a.status), (123, ""));
+        assert_eq!(a.metrics[0].1, 72);
+    }
+    #[test]
     fn alias_survives_refresh_but_never_follows_a_different_google_user() {
         let mut s = State {
             data: Settings::default(),
             demo: false,
             busy: None,
             message: "",
-            scroll: 0,
+            ..Default::default()
         };
         let mut account = Account {
             id: google::ID,
@@ -342,7 +399,7 @@ mod tests {
             demo: false,
             busy: None,
             message: "",
-            scroll: 0,
+            ..Default::default()
         };
         for id in [5, 7] {
             s.apply(

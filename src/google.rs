@@ -103,7 +103,10 @@ fn agy(args: &[&str], seconds: u64) -> Result<Vec<u8>, &'static str> {
             Ok(Some(s)) if s.success() => {
                 return rx.recv_timeout(Duration::from_secs(2)).map_err(|_| ERROR);
             }
-            Ok(Some(_)) => return Err(ERROR),
+            Ok(Some(status)) if args == ["login", "--status"] && status.code() == Some(1) => {
+                return Err(codex::RECONNECT);
+            }
+            Ok(Some(_)) => return Err("Antigravity: servicio no disponible"),
             Ok(None) => thread::sleep(Duration::from_millis(150)),
             Err(_) => break,
         }
@@ -137,11 +140,11 @@ pub fn run(action: Action) -> Result<Option<Account>, &'static str> {
     fs::create_dir_all(home()).map_err(|_| ERROR)?;
     let status = match agy(&["login", "--status"], 10) {
         Ok(status) => status,
-        Err(_) if action == Action::Read => return Err(codex::RECONNECT),
-        Err(_) => {
+        Err(codex::RECONNECT) if action == Action::Login => {
             agy(&["login"], 300)?;
             agy(&["login", "--status"], 10)?
         }
+        Err(e) => return Err(e),
     };
     let bytes = agy(&["usage", "--json"], 30)?;
     let mut account = parse(&serde_json::from_slice(&bytes).map_err(|_| ERROR)?)?;

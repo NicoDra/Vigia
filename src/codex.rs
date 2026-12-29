@@ -166,7 +166,10 @@ pub fn run(id: u64, action: Action) -> Result<Option<Account>> {
                 .map_err(|_| FAILED)?;
             let reply = rx
                 .recv_timeout(Duration::from_secs(20))
-                .map_err(|_| FAILED)?;
+                .map_err(|e| match e {
+                    mpsc::RecvTimeoutError::Timeout => "OpenAI: tiempo de espera agotado",
+                    mpsc::RecvTimeoutError::Disconnected => FAILED,
+                })?;
             if reply["id"] != n || reply.get("error").is_some() {
                 return Err(FAILED);
             }

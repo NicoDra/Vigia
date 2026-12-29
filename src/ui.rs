@@ -25,6 +25,7 @@ thread_local! {
 
 #[derive(Default)]
 struct View {
+    startup: bool,
     alias: Option<String>,
     settings: bool,
     menu: bool,
@@ -284,6 +285,52 @@ fn menu(w: HWND, kind: u32) {
     }
 }
 
+fn startup(set: Option<bool>) -> Result<bool, ()> {
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide("Vigia");
+    let path = std::env::current_exe().map_err(|_| ())?;
+    let command = wide(&format!("\"{}\" --tray", path.display()));
+    let mut size = std::mem::size_of_val(command.as_slice()) as u32;
+    // SAFETY: all strings are terminated and live throughout each call; sizes are bytes.
+    unsafe {
+        if set == Some(true) {
+            return (RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                command.as_ptr().cast(),
+                size,
+            ) == 0)
+                .then_some(true)
+                .ok_or(());
+        }
+        let mut buf = vec![0u16; command.len()];
+        let result = RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        );
+        if result == ERROR_FILE_NOT_FOUND || result == ERROR_MORE_DATA {
+            return Ok(false);
+        }
+        if result != 0 {
+            return Err(());
+        }
+        let enabled = String::from_utf16_lossy(&buf)
+            .eq_ignore_ascii_case(&String::from_utf16_lossy(&command));
+        if enabled && set == Some(false) {
+            return (RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) == 0)
+                .then_some(false)
+                .ok_or(());
+        }
+        Ok(enabled)
+    }
+}
 fn act(w: HWND, id: u32) {
     // SAFETY: only fixed, trusted provider URLs reach ShellExecuteW.
     unsafe {
@@ -315,6 +362,9 @@ fn act(w: HWND, id: u32) {
             _ => {}
         }
         APP.with_borrow_mut(|s| {
+            if matches!(id, 1 | 4 | 5 | 14 | 17) {
+                s.connectivity(network::offline());
+            }
             let selected = s.data.selected;
             if matches!(id,4..=6|14|16..=18) {
                 if s.busy.is_some() {
@@ -339,7 +389,16 @@ fn act(w: HWND, id: u32) {
                     s.demo = !s.demo;
                     VIEW.with_borrow_mut(|v| v.settings = false)
                 }
-                9 | 12 => VIEW.with_borrow_mut(|v| v.settings = id == 9),
+                9 | 12 => VIEW.with_borrow_mut(|v| {
+                    v.settings = id == 9;
+                    if v.settings {
+                        v.startup = startup(None).unwrap_or(false)
+                    }
+                }),
+                26 => VIEW.with_borrow_mut(|v| match startup(Some(!v.startup)) {
+                    Ok(on) => v.startup = on,
+                    Err(()) => s.message = "No se pudo cambiar el inicio con Windows",
+                }),
                 14 => s.start(Action::Login, google::ID),
                 16 => s.start(Action::Logout, google::ID),
                 17 => s.start(Action::Login, kimi::ID),
@@ -363,6 +422,9 @@ fn act(w: HWND, id: u32) {
                     }
                 }
                 _ => {}
+            }
+            if s.refresh_pending {
+                s.start(Action::Read, 0)
             }
             if matches!(id, 3 | 7 | 9 | 12 | 200..) {
                 s.scroll = 0;
@@ -437,6 +499,9 @@ fn tray(w: HWND, op: u32) {
     data.uCallbackMessage = TRAY;
     let tip = APP.with_borrow(|s| {
         let mut lines = vec!["Vigía".to_string()];
+        if s.offline && !s.demo {
+            return format!("Vigía\n{}", network::OFFLINE);
+        }
         if !s.demo {
             for (p, a) in VIEW.with_borrow(|v| cards(s, v)) {
                 if a.status.is_empty()
@@ -640,7 +705,15 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 position(w, false)
             }
             WM_DISPLAYCHANGE => position(w, false),
-            WM_TIMER => {
+            network::CHANGED | WM_TIMER => {
+                if (msg == network::CHANGED || matches!(wp, 1 | 2 | 3 | 5))
+                    && APP.with_borrow_mut(|s| s.connectivity(network::offline()))
+                {
+                    tray(w, NIM_MODIFY);
+                    if wp != 1 {
+                        act(w, 1)
+                    }
+                }
                 if wp == 1 {
                     act(w, 1)
                 }
@@ -650,6 +723,9 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                     if APP.with_borrow(|s| s.busy.is_none()) {
                         KillTimer(w, 3);
+                        if APP.with_borrow(|s| s.refresh_pending) {
+                            act(w, 1)
+                        }
                         tray(w, NIM_MODIFY);
                         position(w, false);
                     }
@@ -761,10 +837,14 @@ pub fn run() {
             v.explorer = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())
         });
         theme(w);
+        let monitor = network::Monitor::listen(w);
+        if !monitor.active() {
+            SetTimer(w, 5, 15000, None);
+        }
         tray(w, NIM_ADD);
         SetTimer(w, 1, 300000, None);
         act(w, 1);
-        position(w, true);
+        position(w, !std::env::args_os().any(|arg| arg == "--tray"));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -785,7 +865,7 @@ mod tests {
             demo: true,
             busy: None,
             message: "",
-            scroll: 0,
+            ..Default::default()
         };
         s.data.accounts = s.visible(0);
         let mut google = s.visible(3).remove(0);
@@ -809,7 +889,9 @@ mod tests {
             ("settings", true, true, 100),
             ("night", false, true, 150),
             ("light", true, false, 125),
+            ("offline", false, false, 100),
         ] {
+            s.offline = name == "offline";
             let mut v = View {
                 settings,
                 dark,
@@ -854,7 +936,7 @@ mod tests {
             demo: false,
             busy: None,
             message: "",
-            scroll: 0,
+            ..Default::default()
         };
         let mut v = View::default();
         assert!(cards(&s, &v).is_empty());

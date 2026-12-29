@@ -388,12 +388,13 @@ fn settings(c: &Canvas, s: &State, v: &mut View, bottom: i32) {
         ("Ocultar correos", s.data.private, 2, 13),
         ("Mostrar todas las cuentas", s.data.expanded, 3, 14),
         ("Modo de demostración", s.demo, 7, 16),
+        ("Iniciar con Windows", v.startup, 26, 9),
     ]
     .into_iter()
     .enumerate()
     {
-        let top = y + 358 + i as i32 * 50;
-        c.button(v, rect(10, top, 414, 48), id);
+        let top = y + 356 + i as i32 * 42;
+        c.button(v, rect(10, top + 3, 414, 42), id);
         c.image(image, 24, top + 16);
         c.text(rect(56, top, 220, 48), label, 15, p.fg);
         if id == 19 {
@@ -443,8 +444,15 @@ fn panel(c: &Canvas, s: &State, v: &mut View, bottom: i32) {
     }
     c.button(v, rect(378, 10, 40, 40), 9);
     c.image(5, 390, 22);
+    let offline = s.offline && !s.demo;
+    if offline {
+        c.image(12, 22, 59);
+        c.text(rect(48, 52, 360, 30), network::OFFLINE, 15, p.warning);
+    }
     if entries.is_empty() {
-        c.image(21, 193, 73);
+        if !offline {
+            c.image(21, 193, 73);
+        }
         c.label(
             rect(12, 129, 410, 28),
             if s.data.accounts.is_empty() && s.data.google.is_none() && s.data.kimi.is_none() {
@@ -466,9 +474,11 @@ fn panel(c: &Canvas, s: &State, v: &mut View, bottom: i32) {
         );
         return;
     }
-    c.text(rect(22, 53, 125, 30), "Límite", 13, p.muted);
-    c.right(rect(202, 53, 106, 30), "Restante", 13, p.muted);
-    c.right(rect(315, 53, 97, 30), "Reinicia en", 13, p.muted);
+    if !offline {
+        c.text(rect(22, 53, 125, 30), "Límite", 13, p.muted);
+        c.right(rect(202, 53, 106, 30), "Restante", 13, p.muted);
+        c.right(rect(315, 53, 97, 30), "Reinicia en", 13, p.muted);
+    }
     c.block(rect(20, 87, 394, 1), p.line, 0);
     c.clip(HEAD, bottom);
     let mut y = HEAD - s.scroll;
@@ -502,7 +512,7 @@ fn panel(c: &Canvas, s: &State, v: &mut View, bottom: i32) {
         }
         for (i, (name, n, t)) in a.metrics.iter().enumerate() {
             let top = y + 46 + 28 * i as i32;
-            let stale = t.is_some_and(|time| time <= now()) || !a.status.is_empty();
+            let stale = offline || t.is_some_and(|time| time <= now()) || !a.status.is_empty();
             let color = if stale {
                 p.muted
             } else if *n <= 15 {
@@ -538,6 +548,26 @@ fn panel(c: &Canvas, s: &State, v: &mut View, bottom: i32) {
 fn footer(c: &Canvas, s: &State, v: &mut View, top: i32) {
     let p = &c.p;
     c.block(rect(0, top, WIDTH, 1), p.line, 0);
+    if s.offline && !s.demo && !v.settings {
+        let last = cards(s, v)
+            .iter()
+            .filter(|(_, a)| !a.metrics.is_empty())
+            .map(|(_, a)| a.updated)
+            .min()
+            .unwrap_or(0);
+        let text = if last == 0 {
+            "Se actualizará cuando vuelva internet".into()
+        } else if now().saturating_sub(last) < 60 {
+            "Datos guardados hace menos de un minuto".into()
+        } else {
+            format!(
+                "Últimos datos guardados · hace {} min",
+                now().saturating_sub(last) / 60
+            )
+        };
+        c.text(rect(20, top, 394, FOOT), &text, 14, p.muted);
+        return;
+    }
     if let Some(n) = &v.notice {
         c.image(if n.success { 18 } else { 12 }, 20, top + 15);
         c.text(
@@ -586,7 +616,11 @@ fn footer(c: &Canvas, s: &State, v: &mut View, top: i32) {
         let last = entries.iter().map(|(_, a)| a.updated).min().unwrap_or(0);
         let age = now().saturating_sub(last) / 60;
         let status = if last == 0 || v.settings {
-            "Actualización cada 5 min".into()
+            if s.offline {
+                network::OFFLINE.into()
+            } else {
+                "Actualización cada 5 min".into()
+            }
         } else if age == 0 {
             "Actualizado recién".into()
         } else {

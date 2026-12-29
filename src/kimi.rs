@@ -184,6 +184,8 @@ pub fn run(action: Action) -> Result<Option<Account>> {
         .map_err(|e| match e {
             ureq::Error::StatusCode(401 | 403) => "Kimi rechazó la clave o el acceso",
             ureq::Error::StatusCode(429) => "Kimi: demasiadas consultas",
+            ureq::Error::StatusCode(500..=599) => "Kimi: servicio temporalmente no disponible",
+            ureq::Error::Timeout(_) => "Kimi: tiempo de espera agotado",
             _ => "No se pudo consultar Kimi",
         })?;
     let a = parse(&res.body_mut().read_json().map_err(|_| INVALID)?)?;
